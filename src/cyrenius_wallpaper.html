@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<title>CYRENIUS — Neural Network</title>
+<style>
+  html, body { margin:0; padding:0; overflow:hidden; background:#000; width:100%; height:100%; }
+  canvas { display:block; background:#000; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+function resize() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------- Paleta "sublime" (transición continua de tono) ----------
+function hslColor(hue, sat, light, alpha) {
+  return `hsla(${hue % 360}, ${sat}%, ${light}%, ${alpha})`;
+}
+
+const NODE_COUNT = 130;
+const LINK_DIST = 150;
+
+class Node {
+  constructor() {
+    this.x = Math.random() * canvas.width;
+    this.y = Math.random() * canvas.height;
+    this.vx = (Math.random() - 0.5) * 1.1;
+    this.vy = (Math.random() - 0.5) * 1.1;
+    this.r = Math.random() * 0.8 + 0.6;
+    this.hue = 160 + Math.random() * 100;       // rango verde-azul-violeta
+    this.hueSpeed = (Math.random() - 0.5) * 0.6;
+    this.energy = Math.random();                 // 0=inactivo, 1=transmitiendo
+    this.energyTarget = Math.random();
+    this.flash = 0;                               // luz blanca intensa (0=apagada)
+    this.flashDecay = 0.965 + Math.random() * 0.02; // velocidad de apagado, aleatoria por nodo
+
+    // ciclo de vida: nace, vive, muere y renace en otro punto -> rutas nuevas
+    this.life = Math.random();          // 0 a 1 = fase de vida
+    this.lifeSpeed = 0.0018 + Math.random() * 0.003; // duración total de vida, aleatoria
+    this.state = 'alive';               // 'alive' | 'dying' | 'born'
+  }
+  rebirth() {
+    this.x = Math.random() * canvas.width;
+    this.y = Math.random() * canvas.height;
+    this.vx = (Math.random() - 0.5) * 1.1;
+    this.vy = (Math.random() - 0.5) * 1.1;
+    this.hue = 160 + Math.random() * 100;
+    this.life = 0;
+    this.flash = 0;
+  }
+  ignite() {
+    this.flash = 1; // se enciende a full intensidad de golpe (fija, no parpadea)
+  }
+  step() {
+    this.x += this.vx;
+    this.y += this.vy;
+    if (this.x < 0 || this.x > canvas.width) this.vx *= -1;
+    if (this.y < 0 || this.y > canvas.height) this.vy *= -1;
+
+    // deriva de color continua ("sublimación")
+    this.hue += this.hueSpeed;
+    if (this.hue < 140 || this.hue > 300) this.hueSpeed *= -1;
+
+    // energía fluctuante -> intensidad del nodo
+    this.energy += (this.energyTarget - this.energy) * 0.02;
+    if (Math.abs(this.energy - this.energyTarget) < 0.02) {
+      this.energyTarget = Math.random();
+    }
+
+    // apagado lento de la luz blanca
+    if (this.flash > 0.001) {
+      this.flash *= this.flashDecay;
+    } else {
+      this.flash = 0;
+    }
+
+    // avance del ciclo de vida
+    this.life += this.lifeSpeed;
+    if (this.life >= 1) {
+      this.rebirth();
+    }
+  }
+  // opacidad según fase de vida: fade-in al nacer, fade-out al morir
+  lifeAlpha() {
+    if (this.life < 0.08) return this.life / 0.08;          // naciendo
+    if (this.life > 0.88) return (1 - this.life) / 0.12;    // muriendo
+    return 1;
+  }
+}
+
+const nodes = [];
+for (let i = 0; i < NODE_COUNT; i++) nodes.push(new Node());
+
+// ---------- Mensajes viajando entre nodos (asimétricos) ----------
+class Message {
+  constructor(from, to) {
+    this.from = from;
+    this.to = to;
+    this.t = 0;
+    this.speed = 0.006 + Math.random() * 0.018; // velocidad variable = asimetría temporal
+    this.hue = from.hue;
+    this.size = 1.5 + Math.random() * 2;
+  }
+  step() {
+    this.t += this.speed;
+    return this.t <= 1;
+  }
+  pos() {
+    // leve curvatura para que no se vea lineal/mecánico
+    const mx = (this.from.x + this.to.x) / 2 + Math.sin(this.t * Math.PI) * 12;
+    const my = (this.from.y + this.to.y) / 2 + Math.cos(this.t * Math.PI) * 12;
+    const x = (1 - this.t) * (1 - this.t) * this.from.x + 2 * (1 - this.t) * this.t * mx + this.t * this.t * this.to.x;
+    const y = (1 - this.t) * (1 - this.t) * this.from.y + 2 * (1 - this.t) * this.t * my + this.t * this.t * this.to.y;
+    return { x, y };
+  }
+}
+
+let messages = [];
+
+function spawnMessage() {
+  // elige nodos cercanos y vivos para que el mensaje sea visualmente coherente
+  const candidates = nodes.filter(n => n.lifeAlpha() > 0.6);
+  if (candidates.length < 2) return;
+  const a = candidates[Math.floor(Math.random() * candidates.length)];
+  let closest = null, minD = Infinity;
+  for (const b of candidates) {
+    if (b === a) continue;
+    const d = Math.hypot(a.x - b.x, a.y - b.y);
+    if (d < LINK_DIST * 1.4 && d < minD) { minD = d; closest = b; }
+  }
+  if (closest) {
+    messages.push(new Message(a, closest));
+    a.energyTarget = 1; // emisor se activa
+    a.ignite();          // luz blanca intensa al enviar
+  }
+}
+setInterval(spawnMessage, 90);
+
+// ---------- Render ----------
+function draw() {
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // conexiones tenues (sinapsis en reposo)
+  for (let i = 0; i < nodes.length; i++) {
+    for (let j = i + 1; j < nodes.length; j++) {
+      const a = nodes[i], b = nodes[j];
+      const dx = a.x - b.x, dy = a.y - b.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist < LINK_DIST) {
+        const lifeA = a.lifeAlpha(), lifeB = b.lifeAlpha();
+        const alpha = (1 - dist / LINK_DIST) * 0.45 * (0.5 + Math.max(a.energy, b.energy) * 0.5) * lifeA * lifeB;
+        ctx.strokeStyle = hslColor((a.hue + b.hue) / 2, 85, 65, alpha);
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
+      }
+    }
+  }
+
+  // nodos con color/tamaño según energía (efecto "sublime")
+  nodes.forEach(n => {
+    n.step();
+    const lifeA = n.lifeAlpha();
+    const light = 45 + n.energy * 35;
+    const sat = 70 + n.energy * 30;
+    const alpha = (0.5 + n.energy * 0.5) * lifeA;
+    const radius = n.r + n.energy * 1.1;
+
+    if (n.energy > 0.4) {
+      ctx.shadowBlur = 12 * n.energy * lifeA;
+      ctx.shadowColor = hslColor(n.hue, sat, light, 0.9);
+    } else {
+      ctx.shadowBlur = 0;
+    }
+
+    ctx.fillStyle = hslColor(n.hue, sat, light, alpha);
+    ctx.beginPath();
+    ctx.arc(n.x, n.y, radius, 0, Math.PI * 2);
+    ctx.fill();
+
+    // luz blanca intensa y fija (conexión/envío de datos), se apaga lentamente
+    if (n.flash > 0.01) {
+      ctx.shadowBlur = 25 * n.flash * lifeA;
+      ctx.shadowColor = `rgba(255,255,255,${n.flash * lifeA})`;
+      ctx.fillStyle = `rgba(255,255,255,${n.flash * lifeA})`;
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, radius + n.flash * 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  });
+  ctx.shadowBlur = 0;
+
+  // mensajes viajando (paquetes de datos con estela)
+  messages = messages.filter(m => {
+    const alive = m.step();
+    if (alive) {
+      const p = m.pos();
+      const grad = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, m.size * 4);
+      grad.addColorStop(0, hslColor(m.hue, 100, 75, 0.95));
+      grad.addColorStop(1, hslColor(m.hue, 100, 60, 0));
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, m.size * 4, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = hslColor(m.hue, 100, 85, 1);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, m.size, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // al llegar, el nodo destino se "enciende"
+      m.to.energyTarget = 1;
+      m.to.ignite(); // luz blanca intensa al recibir
+    }
+    return alive;
+  });
+
+  drawLogo();
+  requestAnimationFrame(draw);
+}
+
+// ---------- Marca CYRENIUS ----------
+let logoPulse = 0;
+function drawLogo() {
+  logoPulse += 0.015;
+  const cx = canvas.width / 2;
+  const cy = canvas.height / 2;
+  const glow = Math.sin(logoPulse) * 0.3 + 0.7;
+
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  const grad = ctx.createRadialGradient(cx, cy, 10, cx, cy, 260);
+  grad.addColorStop(0, `rgba(0,255,200,${0.10 * glow})`);
+  grad.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(cx - 300, cy - 200, 600, 400);
+
+  ctx.font = '600 74px "Segoe UI", Arial, sans-serif';
+  ctx.shadowColor = `rgba(0,255,200,${0.8 * glow})`;
+  ctx.shadowBlur = 25;
+  ctx.fillStyle = 'rgba(210,255,245,0.85)';
+  ctx.letterSpacing = '10px';
+  ctx.fillText('CYRENIUS', cx, cy);
+
+  ctx.shadowBlur = 8;
+  ctx.font = '300 15px "Segoe UI", Arial, sans-serif';
+  ctx.fillStyle = `rgba(0,220,255,${0.6 * glow})`;
+  ctx.letterSpacing = '6px';
+  ctx.fillText('SECURITY · NODES · AUTONOMY', cx, cy + 45);
+
+  ctx.restore();
+}
+
+draw();
+</script>
+</body>
+</html>
